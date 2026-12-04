@@ -88,7 +88,7 @@ static BIND_OUTCOME: OnceCell<std::result::Result<(), String>> = OnceCell::new()
 /// Pdfium's public C API is process-global and does not support concurrent calls.
 /// Keep the guard for the complete document lifetime, including `PdfDocument::drop()`,
 /// so page/text handles cannot overlap another extraction's allocation and cleanup.
-static PDFIUM_OPERATION_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static PDFIUM_OPERATION_LOCK: Mutex<()> = Mutex::new(());
 
 /// Both load errors, when a directory was tried first, and the guidance for the build in use.
 fn bind_failure_message(statically_linked: bool, directory_attempt: Option<(&str, &str)>, final_error: &str) -> String {
@@ -164,7 +164,7 @@ fn bind_process_global() -> std::result::Result<(), String> {
 /// Binds the pdfium FFI library exactly once per process. See the module doc
 /// comment for why this must not be attempted more than once. Blocking: call it
 /// from the blocking pool.
-fn bind_once() -> Result<()> {
+pub(crate) fn bind_once() -> Result<()> {
     BIND_OUTCOME
         .get_or_init(bind_process_global)
         .clone()

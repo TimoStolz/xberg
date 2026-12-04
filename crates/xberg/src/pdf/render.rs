@@ -1036,6 +1036,12 @@ pub(crate) fn render_pdf_layout_page(
     // and the bridge reproduces those exact pixels under the same render budget. ~keep
     let (raster, dpi) = render_page_capturing_glyph_drops(page_index, || {
         guard_render_panic(page_index, || {
+            // Experiment: pdfium rasters at the DPI the native path chose, budget ignored. ~keep
+            #[cfg(all(feature = "pdf-pdfium", feature = "image-encode"))]
+            if super::render_pdfium_experiment::enabled() {
+                return super::render_pdfium_experiment::render_page(doc, page_index, options.dpi)
+                    .map(|raster| (raster, options.dpi));
+            }
             xberg_native_pdf::rendering::render_rgb8_page_with_dpi_budget(
                 doc,
                 page_index,
@@ -1181,8 +1187,23 @@ type OcrPageRenderer<T> = fn(
     usize,
 ) -> std::result::Result<(T, u32, bool), (xberg_native_pdf::Error, bool)>;
 
+/// The raster types [`render_pdf_ocr_page_through`] produces; the pdfium experiment needs to build
+/// them from RGB8 pixels, the native path does not care.
 #[cfg(any(feature = "ocr", feature = "ocr-pipeline", feature = "layout-detection"))]
-fn render_pdf_ocr_page_through<T>(
+#[cfg(all(feature = "pdf-pdfium", feature = "image-encode"))]
+trait OcrPageRaster: super::render_pdfium_experiment::FromPdfiumPixels {}
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline", feature = "layout-detection"))]
+#[cfg(all(feature = "pdf-pdfium", feature = "image-encode"))]
+impl<T: super::render_pdfium_experiment::FromPdfiumPixels> OcrPageRaster for T {}
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline", feature = "layout-detection"))]
+#[cfg(not(all(feature = "pdf-pdfium", feature = "image-encode")))]
+trait OcrPageRaster {}
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline", feature = "layout-detection"))]
+#[cfg(not(all(feature = "pdf-pdfium", feature = "image-encode")))]
+impl<T> OcrPageRaster for T {}
+
+#[cfg(any(feature = "ocr", feature = "ocr-pipeline", feature = "layout-detection"))]
+fn render_pdf_ocr_page_through<T: OcrPageRaster>(
     (doc, page_index): (&xberg_native_pdf::PdfDocument, usize),
     images_config: Option<&crate::core::config::ImageExtractionConfig>,
     security_limits: &crate::extractors::security::SecurityLimits,
@@ -1210,6 +1231,12 @@ fn render_pdf_ocr_page_through<T>(
     };
     let (rendered, dpi, type0_ink_loss) = render_page_capturing_glyph_drops(page_index, || {
         guard_render_panic(page_index, || {
+            // Experiment: pdfium rasters at the planned DPI; no budget, no Type0 ink evidence. ~keep
+            #[cfg(all(feature = "pdf-pdfium", feature = "image-encode"))]
+            if super::render_pdfium_experiment::enabled() {
+                return super::render_pdfium_experiment::render_page::<T>(doc, page_index, options.dpi)
+                    .map(|raster| (raster, options.dpi, false));
+            }
             render(doc, page_index, options.dpi, floor, security_limits.max_content_size).map_err(
                 |(error, exceeded)| {
                     *source_budget_exceeded = exceeded;
@@ -1271,6 +1298,13 @@ fn render_page_with_options(
     // instead of leaving it armed on a pooled thread.
     render_page_capturing_glyph_drops(page_index, || {
         guard_render_panic(page_index, || {
+            // Experiment: pdfium PNG rasters at the requested DPI, budget ignored. ~keep
+            #[cfg(all(feature = "pdf-pdfium", feature = "image-encode"))]
+            if super::render_pdfium_experiment::enabled()
+                && options.format == xberg_native_pdf::rendering::ImageFormat::Png
+            {
+                return super::render_pdfium_experiment::render_page(doc, page_index, options.dpi);
+            }
             if let Some(limit) = max_png_working_bytes {
                 xberg_native_pdf::rendering::render_png_page_with_budget(doc, page_index, options.dpi, limit)
             } else {
