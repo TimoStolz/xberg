@@ -1,0 +1,346 @@
+From fcd4f81c7cd264cc67b5ff182322c536229a2454 Mon Sep 17 00:00:00 2001
+From: Timo Stolz <timo.stolz@gmail.com>
+Date: Fri, 4 Dec 2026 22:48:59 +0100
+Subject: [PATCH] feat(pdf): XBERG_RASTER_PDFIUM renders page rasters with
+ pdfium
+
+XBERG_RASTER_PDFIUM=1 takes page rasters from pdfium instead of the native
+renderer. It covers the three raster producers: the layout page raster
+(render_pdf_layout_page), the OCR page raster (render_pdf_ocr_page_through)
+and the PNG page render (render_page_with_options). The canvas size is
+identical to the native path (same DPI plan); the render budget and the
+Type0 ink evidence are not applied. Experiment pending config plumbing.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+---
+ crates/xberg/src/extractors/pdf/mod.rs        |   2 +-
+ .../xberg/src/extractors/pdf/pdfium_engine.rs |   4 +-
+ crates/xberg/src/pdf/mod.rs                   |   3 +
+ crates/xberg/src/pdf/render.rs                |  36 +++-
+ .../xberg/src/pdf/render_pdfium_experiment.rs | 196 ++++++++++++++++++
+ 5 files changed, 237 insertions(+), 4 deletions(-)
+ create mode 100644 crates/xberg/src/pdf/render_pdfium_experiment.rs
+
+diff --git a/crates/xberg/src/extractors/pdf/mod.rs b/crates/xberg/src/extractors/pdf/mod.rs
+index 9100b3b93b..d01a189ec2 100644
+--- a/crates/xberg/src/extractors/pdf/mod.rs
++++ b/crates/xberg/src/extractors/pdf/mod.rs
+@@ -35,7 +35,7 @@ pub(crate) mod ocr;
+ mod outline_ocr;
+ mod pages;
+ #[cfg(all(feature = "pdf", feature = "pdf-pdfium", not(target_arch = "wasm32")))]
+-mod pdfium_engine;
++pub(crate) mod pdfium_engine;
+ #[cfg(feature = "layout-detection")]
+ pub(crate) mod reading_order;
+ #[cfg(all(feature = "liter-llm", feature = "layout-detection"))]
+diff --git a/crates/xberg/src/extractors/pdf/pdfium_engine.rs b/crates/xberg/src/extractors/pdf/pdfium_engine.rs
+index 1ab65e0109..c0b2fb6966 100644
+--- a/crates/xberg/src/extractors/pdf/pdfium_engine.rs
++++ b/crates/xberg/src/extractors/pdf/pdfium_engine.rs
+@@ -88,7 +88,7 @@ static BIND_OUTCOME: OnceCell<std::result::Result<(), String>> = OnceCell::new()
+ /// Pdfium's public C API is process-global and does not support concurrent calls.
+ /// Keep the guard for the complete document lifetime, including `PdfDocument::drop()`,
+ /// so page/text handles cannot overlap another extraction's allocation and cleanup.
+-static PDFIUM_OPERATION_LOCK: Mutex<()> = Mutex::new(());
++pub(crate) static PDFIUM_OPERATION_LOCK: Mutex<()> = Mutex::new(());
+ 
+ /// Both load errors, when a directory was tried first, and the guidance for the build in use.
+ fn bind_failure_message(statically_linked: bool, directory_attempt: Option<(&str, &str)>, final_error: &str) -> String {
+@@ -164,7 +164,7 @@ fn bind_process_global() -> std::result::Result<(), String> {
+ /// Binds the pdfium FFI library exactly once per process. See the module doc
+ /// comment for why this must not be attempted more than once. Blocking: call it
+ /// from the blocking pool.
+-fn bind_once() -> Result<()> {
++pub(crate) fn bind_once() -> Result<()> {
+     BIND_OUTCOME
+         .get_or_init(bind_process_global)
+         .clone()
+diff --git a/crates/xberg/src/pdf/mod.rs b/crates/xberg/src/pdf/mod.rs
+index a3bb870834..f8096d63a2 100644
+--- a/crates/xberg/src/pdf/mod.rs
++++ b/crates/xberg/src/pdf/mod.rs
+@@ -35,6 +35,9 @@ pub(crate) mod object_graph;
+ #[cfg(feature = "pdf")]
+ /// PDF page rendering to raster images.
+ pub mod render;
++#[cfg(all(feature = "pdf", feature = "pdf-pdfium", feature = "image-encode"))]
++/// Experiment: `XBERG_RASTER_PDFIUM=1` takes page rasters from pdfium.
++pub(crate) mod render_pdfium_experiment;
+ #[cfg(feature = "pdf")]
+ /// Drawn ruling-line detection shared by the layout gate and the table gate.
+ pub(crate) mod rules;
+diff --git a/crates/xberg/src/pdf/render.rs b/crates/xberg/src/pdf/render.rs
+index dc87f58076..3ae48d8a96 100644
+--- a/crates/xberg/src/pdf/render.rs
++++ b/crates/xberg/src/pdf/render.rs
+@@ -1036,6 +1036,12 @@ pub(crate) fn render_pdf_layout_page(
+     // and the bridge reproduces those exact pixels under the same render budget. ~keep
+     let (raster, dpi) = render_page_capturing_glyph_drops(page_index, || {
+         guard_render_panic(page_index, || {
++            // Experiment: pdfium rasters at the DPI the native path chose, budget ignored. ~keep
++            #[cfg(all(feature = "pdf-pdfium", feature = "image-encode"))]
++            if super::render_pdfium_experiment::enabled() {
++                return super::render_pdfium_experiment::render_page(doc, page_index, options.dpi)
++                    .map(|raster| (raster, options.dpi));
++            }
+             xberg_native_pdf::rendering::render_rgb8_page_with_dpi_budget(
+                 doc,
+                 page_index,
+@@ -1181,8 +1187,23 @@ type OcrPageRenderer<T> = fn(
+     usize,
+ ) -> std::result::Result<(T, u32, bool), (xberg_native_pdf::Error, bool)>;
+ 
++/// The raster types [`render_pdf_ocr_page_through`] produces; the pdfium experiment needs to build
++/// them from RGB8 pixels, the native path does not care.
++#[cfg(any(feature = "ocr", feature = "ocr-pipeline", feature = "layout-detection"))]
++#[cfg(all(feature = "pdf-pdfium", feature = "image-encode"))]
++trait OcrPageRaster: super::render_pdfium_experiment::FromPdfiumPixels {}
++#[cfg(any(feature = "ocr", feature = "ocr-pipeline", feature = "layout-detection"))]
++#[cfg(all(feature = "pdf-pdfium", feature = "image-encode"))]
++impl<T: super::render_pdfium_experiment::FromPdfiumPixels> OcrPageRaster for T {}
++#[cfg(any(feature = "ocr", feature = "ocr-pipeline", feature = "layout-detection"))]
++#[cfg(not(all(feature = "pdf-pdfium", feature = "image-encode")))]
++trait OcrPageRaster {}
++#[cfg(any(feature = "ocr", feature = "ocr-pipeline", feature = "layout-detection"))]
++#[cfg(not(all(feature = "pdf-pdfium", feature = "image-encode")))]
++impl<T> OcrPageRaster for T {}
++
+ #[cfg(any(feature = "ocr", feature = "ocr-pipeline", feature = "layout-detection"))]
+-fn render_pdf_ocr_page_through<T>(
++fn render_pdf_ocr_page_through<T: OcrPageRaster>(
+     (doc, page_index): (&xberg_native_pdf::PdfDocument, usize),
+     images_config: Option<&crate::core::config::ImageExtractionConfig>,
+     security_limits: &crate::extractors::security::SecurityLimits,
+@@ -1210,6 +1231,12 @@ fn render_pdf_ocr_page_through<T>(
+     };
+     let (rendered, dpi, type0_ink_loss) = render_page_capturing_glyph_drops(page_index, || {
+         guard_render_panic(page_index, || {
++            // Experiment: pdfium rasters at the planned DPI; no budget, no Type0 ink evidence. ~keep
++            #[cfg(all(feature = "pdf-pdfium", feature = "image-encode"))]
++            if super::render_pdfium_experiment::enabled() {
++                return super::render_pdfium_experiment::render_page::<T>(doc, page_index, options.dpi)
++                    .map(|raster| (raster, options.dpi, false));
++            }
+             render(doc, page_index, options.dpi, floor, security_limits.max_content_size).map_err(
+                 |(error, exceeded)| {
+                     *source_budget_exceeded = exceeded;
+@@ -1271,6 +1298,13 @@ fn render_page_with_options(
+     // instead of leaving it armed on a pooled thread.
+     render_page_capturing_glyph_drops(page_index, || {
+         guard_render_panic(page_index, || {
++            // Experiment: pdfium PNG rasters at the requested DPI, budget ignored. ~keep
++            #[cfg(all(feature = "pdf-pdfium", feature = "image-encode"))]
++            if super::render_pdfium_experiment::enabled()
++                && options.format == xberg_native_pdf::rendering::ImageFormat::Png
++            {
++                return super::render_pdfium_experiment::render_page(doc, page_index, options.dpi);
++            }
+             if let Some(limit) = max_png_working_bytes {
+                 xberg_native_pdf::rendering::render_png_page_with_budget(doc, page_index, options.dpi, limit)
+             } else {
+diff --git a/crates/xberg/src/pdf/render_pdfium_experiment.rs b/crates/xberg/src/pdf/render_pdfium_experiment.rs
+new file mode 100644
+index 0000000000..ce50fe76e5
+--- /dev/null
++++ b/crates/xberg/src/pdf/render_pdfium_experiment.rs
+@@ -0,0 +1,196 @@
++//! Experiment switch: `XBERG_RASTER_PDFIUM=1` takes every page raster the native extraction
++//! path uses (layout detection, OCR, formula crops) from pdfium instead of `xberg_native_pdf`.
++//!
++//! The native renderer draws some embedded Type-1 LaTeX fonts with the wrong glyphs; pdfium
++//! renders the same pages correctly. This module lets the rest of the pipeline run unchanged
++//! on pdfium's pixels so the two rasterizers can be A/B tested end to end.
++//!
++//! Pixel geometry mirrors `xberg_native_pdf`: the page is the MediaBox in display orientation
++//! (`/Rotate` applied), `width_px = ceil(w_pt * dpi / 72)`, `height_px` likewise. The bitmap is
++//! requested at exactly those dimensions so layout boxes project back to points identically.
++//! Pdfium's own page size is the CropBox, so the CropBox is reset to the MediaBox before
++//! rendering when the two differ.
++//!
++//! Pdfium is process-global and single-threaded: the document load, the render and the drop
++//! all happen under the pdfium engine's operation lock.
++
++use std::sync::Once;
++
++use pdfium_render::prelude::*;
++use xberg_native_pdf::rendering::{ImageFormat, RenderedImage, Rgb8Raster};
++
++use crate::extractors::pdf::pdfium_engine::{PDFIUM_OPERATION_LOCK, bind_once};
++
++/// Whether `XBERG_RASTER_PDFIUM` is set to anything but `0`.
++pub(crate) fn enabled() -> bool {
++    std::env::var_os("XBERG_RASTER_PDFIUM").is_some_and(|value| value != "0")
++}
++
++/// A page raster type the pdfium bridge can produce from RGB8 pixels.
++pub(crate) trait FromPdfiumPixels: Sized {
++    fn from_rgb8(raster: Rgb8Raster) -> Result<Self, xberg_native_pdf::Error>;
++}
++
++impl FromPdfiumPixels for Rgb8Raster {
++    fn from_rgb8(raster: Rgb8Raster) -> Result<Self, xberg_native_pdf::Error> {
++        Ok(raster)
++    }
++}
++
++impl FromPdfiumPixels for RenderedImage {
++    fn from_rgb8(raster: Rgb8Raster) -> Result<Self, xberg_native_pdf::Error> {
++        let (width, height) = (raster.width, raster.height);
++        let image = image::RgbImage::from_raw(width, height, raster.data).ok_or_else(|| {
++            xberg_native_pdf::Error::InvalidPdf(format!("pdfium raster does not hold {width}x{height} RGB pixels"))
++        })?;
++        let mut data = Vec::new();
++        image
++            .write_to(&mut std::io::Cursor::new(&mut data), image::ImageFormat::Png)
++            .map_err(|error| {
++                xberg_native_pdf::Error::InvalidPdf(format!("pdfium raster PNG encode failed: {error}"))
++            })?;
++        Ok(RenderedImage {
++            data,
++            width,
++            height,
++            format: ImageFormat::Png,
++        })
++    }
++}
++
++/// Render `page_index` of `doc` with pdfium at `dpi` into `T`.
++///
++/// Every failure (library binding, document load, page load, render, pixel conversion) maps to
++/// [`xberg_native_pdf::Error::InvalidPdf`], the variant the native render guards already use, so
++/// callers keep their render-failure handling.
++pub(crate) fn render_page<T: FromPdfiumPixels>(
++    doc: &xberg_native_pdf::PdfDocument,
++    page_index: usize,
++    dpi: u32,
++) -> Result<T, xberg_native_pdf::Error> {
++    render_rgb8(doc, page_index, dpi).and_then(T::from_rgb8)
++}
++
++fn invalid(page_index: usize, message: impl std::fmt::Display) -> xberg_native_pdf::Error {
++    xberg_native_pdf::Error::InvalidPdf(format!("pdfium raster for page {}: {message}", page_index + 1))
++}
++
++fn announce() {
++    static ANNOUNCED: Once = Once::new();
++    ANNOUNCED.call_once(|| {
++        tracing::info!("XBERG_RASTER_PDFIUM set: page rasters for layout, OCR and formula crops come from pdfium");
++    });
++}
++
++/// The native renderer's canvas size for this page: MediaBox in display orientation, ceil'd.
++fn native_canvas(
++    doc: &xberg_native_pdf::PdfDocument,
++    page_index: usize,
++    dpi: u32,
++) -> Result<Canvas, xberg_native_pdf::Error> {
++    let info = doc.get_page_info(page_index)?;
++    let media = info.media_box;
++    let rotated = matches!(info.rotation.rem_euclid(360), 90 | 270);
++    let (w_pt, h_pt) = if rotated {
++        (media.height, media.width)
++    } else {
++        (media.width, media.height)
++    };
++    let scale = dpi as f32 / 72.0;
++    let width = (w_pt * scale).ceil() as u32;
++    let height = (h_pt * scale).ceil() as u32;
++    if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
++        return Err(invalid(
++            page_index,
++            format!("degenerate canvas {width}x{height} at {dpi} dpi"),
++        ));
++    }
++    let crop_differs = info.crop_box.is_some_and(|crop| {
++        (crop.x - media.x).abs() > 0.01
++            || (crop.y - media.y).abs() > 0.01
++            || (crop.width - media.width).abs() > 0.01
++            || (crop.height - media.height).abs() > 0.01
++    });
++    Ok(Canvas {
++        width,
++        height,
++        media_box: crop_differs.then_some((media.x, media.y, media.x + media.width, media.y + media.height)),
++    })
++}
++
++struct Canvas {
++    width: u32,
++    height: u32,
++    /// `(llx, lly, urx, ury)` to force as CropBox when pdfium's CropBox differs from the MediaBox.
++    media_box: Option<(f32, f32, f32, f32)>,
++}
++
++fn render_rgb8(
++    doc: &xberg_native_pdf::PdfDocument,
++    page_index: usize,
++    dpi: u32,
++) -> Result<Rgb8Raster, xberg_native_pdf::Error> {
++    announce();
++    bind_once().map_err(|error| invalid(page_index, error))?;
++    let canvas = native_canvas(doc, page_index, dpi)?;
++
++    let _guard = PDFIUM_OPERATION_LOCK
++        .lock()
++        .unwrap_or_else(|poisoned| poisoned.into_inner());
++    let pdfium = Pdfium;
++    let document = pdfium
++        .load_pdf_from_byte_slice(doc.source_bytes.as_ref(), None)
++        .map_err(|error| invalid(page_index, format!("load failed: {error:?}")))?;
++    let index = PdfPageIndex::try_from(page_index).map_err(|_| invalid(page_index, "page index out of range"))?;
++    let mut page = document
++        .pages()
++        .get(index)
++        .map_err(|error| invalid(page_index, format!("page load failed: {error:?}")))?;
++    if let Some((llx, lly, urx, ury)) = canvas.media_box {
++        if let Err(error) = page.boundaries_mut().set_crop(PdfRect::new(
++            PdfPoints::new(lly),
++            PdfPoints::new(llx),
++            PdfPoints::new(ury),
++            PdfPoints::new(urx),
++        )) {
++            tracing::warn!(
++                page = page_index + 1,
++                ?error,
++                "pdfium raster: could not reset the CropBox to the MediaBox"
++            );
++        }
++    }
++    let config = PdfRenderConfig::new()
++        .set_fixed_size(canvas.width as Pixels, canvas.height as Pixels)
++        .set_format(PdfBitmapFormat::BGRx)
++        .clear_before_rendering(true)
++        .set_clear_color(PdfColor::WHITE)
++        .render_annotations(true)
++        .render_form_data(true);
++    let bitmap = page
++        .render_with_config(&config)
++        .map_err(|error| invalid(page_index, format!("render failed: {error:?}")))?;
++    let (width, height) = (bitmap.width() as u32, bitmap.height() as u32);
++    let rgba = bitmap.as_rgba_bytes();
++    drop(bitmap);
++    drop(page);
++    drop(document);
++    let expected = (width as usize) * (height as usize) * 4;
++    if width != canvas.width || height != canvas.height || rgba.len() != expected {
++        return Err(invalid(
++            page_index,
++            format!(
++                "unexpected bitmap {width}x{height} ({} bytes), wanted {}x{}",
++                rgba.len(),
++                canvas.width,
++                canvas.height
++            ),
++        ));
++    }
++    let mut data = Vec::with_capacity((width as usize) * (height as usize) * 3);
++    for pixel in rgba.chunks_exact(4) {
++        data.extend_from_slice(&pixel[..3]);
++    }
++    tracing::debug!(page = page_index + 1, dpi, width, height, "pdfium page raster");
++    Ok(Rgb8Raster { width, height, data })
++}
+-- 
+2.56.1
+

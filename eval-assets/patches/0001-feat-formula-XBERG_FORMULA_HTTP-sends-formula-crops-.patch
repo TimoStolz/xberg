@@ -1,0 +1,175 @@
+From 92da19875e4d7708240b64618dae19a56f6ead08 Mon Sep 17 00:00:00 2001
+From: Timo Stolz <timo.stolz@gmail.com>
+Date: Fri, 4 Dec 2026 22:46:48 +0100
+Subject: [PATCH] feat(formula): XBERG_FORMULA_HTTP sends formula crops to an
+ OpenAI-compatible endpoint
+
+XBERG_FORMULA_HTTP=<base url> answers every formula crop through
+{base}/v1/chat/completions as a PNG data URI instead of the pooled
+RapidLaTeXOCR model, so its download is never triggered. XBERG_FORMULA_PROMPT
+overrides the text prompt (default "Formula Recognition:"). 5xx answers and
+transport errors are retried twice. XBERG_FORMULA_DUMP_DIR=<dir> keeps every
+crop as PNG, and XBERG_FORMULA_DEBUG=1 logs one line per formula region.
+Experiment pending config plumbing; not part of the public configuration.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+---
+ crates/xberg/src/extractors/pdf/mod.rs        | 13 ++-
+ .../formula_recognition/http_experiment.rs    | 92 +++++++++++++++++++
+ crates/xberg/src/formula_recognition/mod.rs   | 10 ++
+ 3 files changed, 114 insertions(+), 1 deletion(-)
+ create mode 100644 crates/xberg/src/formula_recognition/http_experiment.rs
+
+diff --git a/crates/xberg/src/extractors/pdf/mod.rs b/crates/xberg/src/extractors/pdf/mod.rs
+index 9100b3b93b..1cc1ad64ca 100644
+--- a/crates/xberg/src/extractors/pdf/mod.rs
++++ b/crates/xberg/src/extractors/pdf/mod.rs
+@@ -2429,7 +2429,18 @@ async fn recognize_pdf_formula_page_inputs(
+                     continue;
+                 };
+                 let crop = image::imageops::crop_imm(rgb, x, y, w, h).to_image();
+-                match crate::formula_recognition::recognize_crop_blocking(crop, layout.acceleration.clone()).await {
++                let recognized =
++                    crate::formula_recognition::recognize_crop_blocking(crop, layout.acceleration.clone()).await;
++                // Experiment switch (P1): `XBERG_FORMULA_DEBUG=1` logs one line per formula region.
++                if std::env::var_os("XBERG_FORMULA_DEBUG").is_some_and(|v| v == "1") {
++                    let outcome = match &recognized {
++                        Ok(Some(latex)) => format!("{} chars", latex.chars().count()),
++                        Ok(None) => "none".to_owned(),
++                        Err(e) => format!("error: {e}"),
++                    };
++                    tracing::debug!("[xberg formula] page={page_number} bbox_px=({x},{y},{w},{h}) result={outcome}");
++                }
++                match recognized {
+                     Ok(Some(latex)) => {
+                         let formula_slot = formula_assign[region_idx].and_then(|i| formula_slots.get_mut(i));
+                         let element_slot = element_assign[region_idx].and_then(|i| elements.get_mut(i));
+diff --git a/crates/xberg/src/formula_recognition/http_experiment.rs b/crates/xberg/src/formula_recognition/http_experiment.rs
+new file mode 100644
+index 0000000000..9f56707a8b
+--- /dev/null
++++ b/crates/xberg/src/formula_recognition/http_experiment.rs
+@@ -0,0 +1,92 @@
++//! Experiment switch: formula recognition through an OpenAI-compatible vision endpoint.
++//!
++//! `XBERG_FORMULA_HTTP=<base url>` (for example `http://127.0.0.1:8098`) sends every formula
++//! crop as a PNG data URI to `{base}/v1/chat/completions` and takes
++//! `choices[0].message.content` (trimmed) as the LaTeX. `XBERG_FORMULA_PROMPT` overrides the
++//! text prompt. While the switch is set the pooled RapidLaTeXOCR recognizer is never built,
++//! so its model download never happens. Not part of the public configuration.
++
++use std::time::Duration;
++
++use base64::Engine as _;
++use image::RgbImage;
++
++const DEFAULT_PROMPT: &str = "Formula Recognition:";
++const TIMEOUT: Duration = Duration::from_secs(600);
++/// One request plus two retries on a 5xx answer or a transport error.
++const ATTEMPTS: usize = 3;
++
++/// The configured base URL without a trailing slash, when the switch is set.
++pub(super) fn endpoint() -> Option<String> {
++    let base = std::env::var("XBERG_FORMULA_HTTP").ok()?;
++    let base = base.trim().trim_end_matches('/');
++    (!base.is_empty()).then(|| base.to_owned())
++}
++
++/// Diagnostics: `XBERG_FORMULA_DUMP_DIR=<dir>` keeps every crop handed to any recognizer as PNG.
++pub(super) fn dump_crop(crop: &RgbImage) {
++    let Some(dir) = std::env::var_os("XBERG_FORMULA_DUMP_DIR") else {
++        return;
++    };
++    static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++    let path = std::path::Path::new(&dir).join(format!("formula_crop_{n:04}.png"));
++    let _ = crop.save_with_format(&path, image::ImageFormat::Png);
++}
++
++pub(super) fn recognize_crop(crop: &RgbImage, base: &str) -> Result<Option<String>, String> {
++    let mut png = Vec::new();
++    image::DynamicImage::ImageRgb8(crop.clone())
++        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
++        .map_err(|e| format!("formula crop png encode failed: {e}"))?;
++    let data_uri = format!(
++        "data:image/png;base64,{}",
++        base64::engine::general_purpose::STANDARD.encode(&png)
++    );
++    let prompt = std::env::var("XBERG_FORMULA_PROMPT").unwrap_or_else(|_| DEFAULT_PROMPT.to_owned());
++    let body = serde_json::json!({
++        "messages": [{
++            "role": "user",
++            "content": [
++                {"type": "image_url", "image_url": {"url": data_uri}},
++                {"type": "text", "text": prompt}
++            ]
++        }],
++        "temperature": 0,
++        "max_tokens": 2048
++    });
++    let url = format!("{base}/v1/chat/completions");
++    let agent: ureq::Agent = ureq::Agent::config_builder()
++        .timeout_global(Some(TIMEOUT))
++        .http_status_as_error(false)
++        .build()
++        .into();
++
++    let mut last_error = String::new();
++    for attempt in 1..=ATTEMPTS {
++        match agent.post(&url).send_json(&body) {
++            Ok(mut response) => {
++                let status = response.status().as_u16();
++                if (500..600).contains(&status) {
++                    last_error = format!("{url}: HTTP {status}");
++                } else if status != 200 {
++                    return Err(format!("formula endpoint {url}: HTTP {status}"));
++                } else {
++                    let json: serde_json::Value = response
++                        .body_mut()
++                        .read_json()
++                        .map_err(|e| format!("formula endpoint {url}: invalid JSON: {e}"))?;
++                    let text = json["choices"][0]["message"]["content"].as_str().unwrap_or("").trim();
++                    return Ok((!text.is_empty()).then(|| text.to_owned()));
++                }
++            }
++            Err(e) => last_error = format!("{url}: {e}"),
++        }
++        if attempt < ATTEMPTS {
++            std::thread::sleep(Duration::from_millis(500 * attempt as u64));
++        }
++    }
++    Err(format!(
++        "formula endpoint failed after {ATTEMPTS} attempts: {last_error}"
++    ))
++}
+diff --git a/crates/xberg/src/formula_recognition/mod.rs b/crates/xberg/src/formula_recognition/mod.rs
+index af93fa694b..ccfb0b7274 100644
+--- a/crates/xberg/src/formula_recognition/mod.rs
++++ b/crates/xberg/src/formula_recognition/mod.rs
+@@ -266,6 +266,13 @@ pub(crate) fn recognize_crop(crop: &RgbImage, accel: Option<&AccelerationConfig>
+     {
+         return Ok(stub(crop));
+     }
++    // Diagnostics: `XBERG_FORMULA_DUMP_DIR=<dir>` keeps every crop, whichever recognizer answers it.
++    http_experiment::dump_crop(crop);
++    // Experiment switch (P1): `XBERG_FORMULA_HTTP=<base url>` answers every crop through an
++    // OpenAI-compatible vision endpoint; the pooled model (and its download) is never built.
++    if let Some(base) = http_experiment::endpoint() {
++        return http_experiment::recognize_crop(crop, &base);
++    }
+     {
+         let last = LAST_INIT_FAILURE
+             .lock()
+@@ -359,6 +366,9 @@ mod worker_tests;
+ 
+ mod pool;
+ 
++// Experiment switch (P1): HTTP formula recognition, see the module docs.
++mod http_experiment;
++
+ /// Test-only public entry: the integration test exercises the full
+ /// download-load-recognize pipeline through this.
+ #[cfg_attr(alef, alef(skip))]
+-- 
+2.56.1
+

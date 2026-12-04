@@ -1,0 +1,214 @@
+From 024d071b9284628a564e38b3a103ffeb3056a9f8 Mon Sep 17 00:00:00 2001
+From: Timo Stolz <timo.stolz@gmail.com>
+Date: Fri, 4 Dec 2026 22:47:26 +0100
+Subject: [PATCH] feat(pdf): XBERG_LAYOUT_CROPS emits a rendered crop per
+ Picture/Chart layout region
+
+XBERG_LAYOUT_CROPS=1 crops every Picture and Chart region the layout model
+found out of the markdown layout rasters and appends it to the extraction
+result as an image, with the page number and the bbox in PDF points. Each
+crop is inserted at its reading-order position at a container boundary, the
+same rule the synthesized formulas follow. The result keeps its page rasters
+for this even without an `images` config. Experiment pending config plumbing.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+---
+ crates/xberg/src/core/pipeline/mod.rs         |   4 +
+ crates/xberg/src/extractors/pdf/mod.rs        |  29 ++++
+ .../src/extractors/pdf/native_finalize.rs     | 128 ++++++++++++++++++
+ 3 files changed, 161 insertions(+)
+
+diff --git a/crates/xberg/src/core/pipeline/mod.rs b/crates/xberg/src/core/pipeline/mod.rs
+index 5ea7b917f6..13efb316cb 100644
+--- a/crates/xberg/src/core/pipeline/mod.rs
++++ b/crates/xberg/src/core/pipeline/mod.rs
+@@ -235,6 +235,10 @@ fn should_retain_images_after_ocr(config: &ExtractionConfig) -> bool {
+     if config.wants_own_bytes_in_result() {
+         return true;
+     }
++    // Experiment switch (P3): layout region crops are returned even without an `images` config.
++    if std::env::var_os("XBERG_LAYOUT_CROPS").is_some_and(|v| v == "1") {
++        return true;
++    }
+     #[cfg(feature = "pdf")]
+     if config
+         .pdf_options
+diff --git a/crates/xberg/src/extractors/pdf/mod.rs b/crates/xberg/src/extractors/pdf/mod.rs
+index 9100b3b93b..95104bef34 100644
+--- a/crates/xberg/src/extractors/pdf/mod.rs
++++ b/crates/xberg/src/extractors/pdf/mod.rs
+@@ -3798,6 +3798,35 @@ impl PdfExtractor {
+             );
+         }
+ 
++        // Experiment switch (P3): `XBERG_LAYOUT_CROPS=1` appends Picture/Chart region crops of the
++        // markdown layout rasters as images (see `native_finalize::append_layout_region_crops`).
++        #[cfg(all(
++            feature = "layout-detection",
++            feature = "formula-recognition",
++            any(feature = "ocr", feature = "ocr-pipeline")
++        ))]
++        if std::env::var_os("XBERG_LAYOUT_CROPS").is_some_and(|v| v == "1") {
++            if std::env::var_os("XBERG_FORMULA_DEBUG").is_some_and(|v| v == "1") {
++                tracing::debug!(
++                    "[xberg crops] layout inputs: images={} detections={}",
++                    markdown_layout_images.as_ref().map_or(0, Vec::len),
++                    markdown_layout_detections.as_ref().map_or(0, Vec::len)
++                );
++            }
++        }
++        #[cfg(all(
++            feature = "layout-detection",
++            feature = "formula-recognition",
++            any(feature = "ocr", feature = "ocr-pipeline")
++        ))]
++        if std::env::var_os("XBERG_LAYOUT_CROPS").is_some_and(|v| v == "1")
++            && let (Some(images), Some(detections)) =
++                (markdown_layout_images.as_deref(), markdown_layout_detections.as_deref())
++        {
++            let page_sizes = pdf_page_sizes_pt(content, images.len());
++            native_finalize::append_layout_region_crops(&mut doc, images, detections, page_sizes.as_deref());
++        }
++
+         #[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+         native_finalize::append_ocr_page_rasters(&mut doc, routing.page_rasters, config, used_ocr, extraction_method);
+ 
+diff --git a/crates/xberg/src/extractors/pdf/native_finalize.rs b/crates/xberg/src/extractors/pdf/native_finalize.rs
+index 74249f9213..18140d67f4 100644
+--- a/crates/xberg/src/extractors/pdf/native_finalize.rs
++++ b/crates/xberg/src/extractors/pdf/native_finalize.rs
+@@ -757,3 +757,131 @@ mod tests {
+         assert_eq!(listed(pages), [vec!["answer".to_string()], vec!["ocr".to_string()]]);
+     }
+ }
++
++/// Experiment switch (P3): `XBERG_LAYOUT_CROPS=1` appends a PNG crop of every Picture or Chart
++/// layout region to `doc.images`, cut from the raster the layout model saw (same scale, 6 px
++/// padding), and places an image element at the region's reading position so the markdown
++/// carries a `![](image_N.png)` placeholder. `bounding_box` is in PDF points with the origin at
++/// the bottom-left, like the embedded PDF images; `width`/`height` are raster pixels.
++#[cfg(all(feature = "layout-detection", feature = "formula-recognition"))]
++pub(super) fn append_layout_region_crops(
++    doc: &mut InternalDocument,
++    layout_images: &[image::RgbImage],
++    detections: &[crate::layout::DetectionResult],
++    page_sizes_pt: Option<&[(f32, f32)]>,
++) {
++    use crate::layout::{BBox, LayoutClass};
++    use crate::types::{BoundingBox, ImageKind};
++    const PADDING_PX: f32 = 6.0;
++
++    let debug = std::env::var_os("XBERG_FORMULA_DEBUG").is_some_and(|v| v == "1");
++    for (page_idx, (raster, detection)) in layout_images.iter().zip(detections).enumerate() {
++        let page_number = page_idx as u32 + 1;
++        if debug {
++            let classes: Vec<String> = detection
++                .detections
++                .iter()
++                .map(|d| format!("{:?}", d.class_name))
++                .collect();
++            tracing::debug!(
++                "[xberg crops] page={page_number} raster={}x{} detections={}",
++                raster.width(),
++                raster.height(),
++                classes.join(",")
++            );
++        }
++        let mut regions: Vec<&crate::layout::LayoutDetection> = detection
++            .detections
++            .iter()
++            .filter(|d| matches!(d.class_name, LayoutClass::Picture | LayoutClass::Chart))
++            .collect();
++        regions.sort_by(|a, b| a.bbox.y1.total_cmp(&b.bbox.y1).then(a.bbox.x1.total_cmp(&b.bbox.x1)));
++        for region in regions {
++            let padded = BBox {
++                x1: region.bbox.x1 - PADDING_PX,
++                y1: region.bbox.y1 - PADDING_PX,
++                x2: region.bbox.x2 + PADDING_PX,
++                y2: region.bbox.y2 + PADDING_PX,
++            };
++            let Some((x, y, w, h)) = padded.clamp_to_image(raster.width(), raster.height()) else {
++                continue;
++            };
++            let crop = image::imageops::crop_imm(raster, x, y, w, h).to_image();
++            let mut png = Vec::new();
++            if image::DynamicImage::ImageRgb8(crop)
++                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
++                .is_err()
++            {
++                continue;
++            }
++            let pixel = BoundingBox {
++                x0: f64::from(x),
++                y0: f64::from(y),
++                x1: f64::from(x + w),
++                y1: f64::from(y + h),
++            };
++            let bbox = page_sizes_pt
++                .and_then(|sizes| sizes.get(page_idx).copied())
++                .map(|(page_w_pt, page_h_pt)| {
++                    crate::pdf::render::pixel_bbox_to_pdf_points(
++                        pixel,
++                        raster.width(),
++                        raster.height(),
++                        page_w_pt,
++                        page_h_pt,
++                    )
++                });
++            let image_index = doc.images.len() as u32;
++            doc.images.push(ExtractedImage {
++                data: png.into(),
++                format: "png".into(),
++                image_index,
++                page_number: Some(page_number),
++                width: Some(w),
++                height: Some(h),
++                bounding_box: bbox,
++                image_kind: Some(if matches!(region.class_name, LayoutClass::Chart) {
++                    ImageKind::Chart
++                } else {
++                    ImageKind::Diagram
++                }),
++                kind_confidence: Some(region.confidence),
++                ..Default::default()
++            });
++            let mut element = InternalElement::text(ElementKind::Image { image_index }, "", 0);
++            element.page = Some(page_number);
++            element.bbox = bbox;
++            insert_element_at_reading_position(doc, element);
++        }
++    }
++}
++
++/// Insert before the first element of a later page, or of the same page lying entirely below
++/// the element's bbox (bottom-left origin); never between a container start and its first
++/// member, and only at a container boundary (same rule as the synthesized formulas).
++#[cfg(all(feature = "layout-detection", feature = "formula-recognition"))]
++fn insert_element_at_reading_position(doc: &mut InternalDocument, element: InternalElement) {
++    let page = element.page;
++    let bbox = element.bbox;
++    let mut at = doc.elements.len();
++    for (index, existing) in doc.elements.iter().enumerate() {
++        if existing.page > page
++            || (existing.page == page
++                && existing
++                    .bbox
++                    .zip(bbox)
++                    .is_some_and(|(existing, placed)| existing.y1 < placed.y0))
++        {
++            at = index;
++            break;
++        }
++    }
++    while at > 0
++        && doc.elements[at - 1].kind.is_container_start()
++        && (doc.elements[at - 1].page.is_none() || doc.elements[at - 1].page >= page)
++    {
++        at -= 1;
++    }
++    let at = super::formula_container_boundary(doc, at, page).unwrap_or(doc.elements.len());
++    super::insert_formula_document_element(doc, at, element);
++}
+-- 
+2.56.1
+
