@@ -266,6 +266,13 @@ pub(crate) fn recognize_crop(crop: &RgbImage, accel: Option<&AccelerationConfig>
     {
         return Ok(stub(crop));
     }
+    // Diagnostics: `XBERG_FORMULA_DUMP_DIR=<dir>` keeps every crop, whichever recognizer answers it.
+    http_experiment::dump_crop(crop);
+    // Experiment switch (P1): `XBERG_FORMULA_HTTP=<base url>` answers every crop through an
+    // OpenAI-compatible vision endpoint; the pooled model (and its download) is never built.
+    if let Some(base) = http_experiment::endpoint() {
+        return http_experiment::recognize_crop(crop, &base);
+    }
     {
         let last = LAST_INIT_FAILURE
             .lock()
@@ -358,6 +365,9 @@ async fn run_with_formula_slot<T: Send + 'static>(
 mod worker_tests;
 
 mod pool;
+
+// Experiment switch (P1): HTTP formula recognition, see the module docs.
+mod http_experiment;
 
 /// Test-only public entry: the integration test exercises the full
 /// download-load-recognize pipeline through this.

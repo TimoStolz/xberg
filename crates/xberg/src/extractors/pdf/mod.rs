@@ -2429,7 +2429,18 @@ async fn recognize_pdf_formula_page_inputs(
                     continue;
                 };
                 let crop = image::imageops::crop_imm(rgb, x, y, w, h).to_image();
-                match crate::formula_recognition::recognize_crop_blocking(crop, layout.acceleration.clone()).await {
+                let recognized =
+                    crate::formula_recognition::recognize_crop_blocking(crop, layout.acceleration.clone()).await;
+                // Experiment switch (P1): `XBERG_FORMULA_DEBUG=1` logs one line per formula region.
+                if std::env::var_os("XBERG_FORMULA_DEBUG").is_some_and(|v| v == "1") {
+                    let outcome = match &recognized {
+                        Ok(Some(latex)) => format!("{} chars", latex.chars().count()),
+                        Ok(None) => "none".to_owned(),
+                        Err(e) => format!("error: {e}"),
+                    };
+                    tracing::debug!("[xberg formula] page={page_number} bbox_px=({x},{y},{w},{h}) result={outcome}");
+                }
+                match recognized {
                     Ok(Some(latex)) => {
                         let formula_slot = formula_assign[region_idx].and_then(|i| formula_slots.get_mut(i));
                         let element_slot = element_assign[region_idx].and_then(|i| elements.get_mut(i));
