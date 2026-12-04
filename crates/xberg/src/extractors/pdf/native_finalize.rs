@@ -685,6 +685,127 @@ fn sync_page_structure_blank_flags(
     }
 }
 
+/// Experiment switch (P3): `XBERG_LAYOUT_CROPS=1` appends a PNG crop of every Picture or Chart
+/// layout region to `doc.images`, cut from the raster the layout model saw (same scale, 6 px
+/// padding), and places an image element at the region's reading position so the markdown
+/// carries a `![](image_N.png)` placeholder. `bounding_box` is in PDF points with the origin at
+/// the bottom-left, like the embedded PDF images; `width`/`height` are raster pixels.
+#[cfg(all(feature = "layout-detection", any(feature = "ocr", feature = "ocr-pipeline")))]
+pub(super) fn append_layout_region_crops(
+    doc: &mut InternalDocument,
+    layout_images: &[image::RgbImage],
+    detections: &[crate::layout::DetectionResult],
+    page_sizes_pt: Option<&[(f32, f32)]>,
+) {
+    use crate::layout::{BBox, LayoutClass};
+    use crate::types::{BoundingBox, ImageKind};
+    const PADDING_PX: f32 = 6.0;
+
+    for (page_idx, (raster, detection)) in layout_images.iter().zip(detections).enumerate() {
+        let page_number = page_idx as u32 + 1;
+        tracing::debug!(
+            page = page_number,
+            raster_width = raster.width(),
+            raster_height = raster.height(),
+            classes = ?detection.detections.iter().map(|d| d.class_name).collect::<Vec<_>>(),
+            "layout region crops: page inputs"
+        );
+        let mut regions: Vec<&crate::layout::LayoutDetection> = detection
+            .detections
+            .iter()
+            .filter(|d| matches!(d.class_name, LayoutClass::Picture | LayoutClass::Chart))
+            .collect();
+        regions.sort_by(|a, b| a.bbox.y1.total_cmp(&b.bbox.y1).then(a.bbox.x1.total_cmp(&b.bbox.x1)));
+        for region in regions {
+            let padded = BBox {
+                x1: region.bbox.x1 - PADDING_PX,
+                y1: region.bbox.y1 - PADDING_PX,
+                x2: region.bbox.x2 + PADDING_PX,
+                y2: region.bbox.y2 + PADDING_PX,
+            };
+            let Some((x, y, w, h)) = padded.clamp_to_image(raster.width(), raster.height()) else {
+                continue;
+            };
+            let crop = image::imageops::crop_imm(raster, x, y, w, h).to_image();
+            let mut png = Vec::new();
+            if image::DynamicImage::ImageRgb8(crop)
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .is_err()
+            {
+                continue;
+            }
+            let pixel = BoundingBox {
+                x0: f64::from(x),
+                y0: f64::from(y),
+                x1: f64::from(x + w),
+                y1: f64::from(y + h),
+            };
+            let bbox = page_sizes_pt
+                .and_then(|sizes| sizes.get(page_idx).copied())
+                .map(|(page_w_pt, page_h_pt)| {
+                    crate::pdf::render::pixel_bbox_to_pdf_points(
+                        pixel,
+                        raster.width(),
+                        raster.height(),
+                        page_w_pt,
+                        page_h_pt,
+                    )
+                });
+            let image_index = doc.images.len() as u32;
+            doc.images.push(ExtractedImage {
+                data: png.into(),
+                format: "png".into(),
+                image_index,
+                page_number: Some(page_number),
+                width: Some(w),
+                height: Some(h),
+                bounding_box: bbox,
+                image_kind: Some(if matches!(region.class_name, LayoutClass::Chart) {
+                    ImageKind::Chart
+                } else {
+                    ImageKind::Diagram
+                }),
+                kind_confidence: Some(region.confidence),
+                ..Default::default()
+            });
+            let mut element = InternalElement::text(ElementKind::Image { image_index }, "", 0);
+            element.page = Some(page_number);
+            element.bbox = bbox;
+            insert_element_at_reading_position(doc, element);
+        }
+    }
+}
+
+/// Insert before the first element of a later page, or of the same page lying entirely below
+/// the element's bbox (bottom-left origin); never between a container start and its first
+/// member, and only at a container boundary (same rule as the synthesized formulas).
+#[cfg(all(feature = "layout-detection", any(feature = "ocr", feature = "ocr-pipeline")))]
+fn insert_element_at_reading_position(doc: &mut InternalDocument, element: InternalElement) {
+    let page = element.page;
+    let bbox = element.bbox;
+    let mut at = doc.elements.len();
+    for (index, existing) in doc.elements.iter().enumerate() {
+        if existing.page > page
+            || (existing.page == page
+                && existing
+                    .bbox
+                    .zip(bbox)
+                    .is_some_and(|(existing, placed)| existing.y1 < placed.y0))
+        {
+            at = index;
+            break;
+        }
+    }
+    while at > 0
+        && doc.elements[at - 1].kind.is_container_start()
+        && (doc.elements[at - 1].page.is_none() || doc.elements[at - 1].page >= page)
+    {
+        at -= 1;
+    }
+    let at = super::formula_container_boundary(doc, at, page).unwrap_or(doc.elements.len());
+    super::insert_formula_document_element(doc, at, element);
+}
+
 #[cfg(all(test, any(feature = "ocr", feature = "ocr-pipeline")))]
 mod tests {
     use super::*;
@@ -755,5 +876,131 @@ mod tests {
 
         let pages = doc.prebuilt_pages.as_deref().expect("pages");
         assert_eq!(listed(pages), [vec!["answer".to_string()], vec!["ocr".to_string()]]);
+    }
+}
+
+#[cfg(all(test, feature = "layout-detection", any(feature = "ocr", feature = "ocr-pipeline")))]
+mod layout_region_crop_tests {
+    use super::*;
+    use crate::layout::{BBox, DetectionResult, LayoutClass, LayoutDetection};
+    use crate::types::{BoundingBox, ImageKind};
+
+    fn paragraph(text: &str, page: u32, bottom: f64, top: f64) -> InternalElement {
+        let mut element = InternalElement::text(ElementKind::Paragraph, text, 0);
+        element.page = Some(page);
+        element.bbox = Some(BoundingBox {
+            x0: 50.0,
+            y0: bottom,
+            x1: 550.0,
+            y1: top,
+        });
+        element
+    }
+
+    fn image_element(image_index: u32, page: u32, bottom: f64, top: f64) -> InternalElement {
+        let mut element = InternalElement::text(ElementKind::Image { image_index }, "", 0);
+        element.page = Some(page);
+        element.bbox = Some(BoundingBox {
+            x0: 100.0,
+            y0: bottom,
+            x1: 400.0,
+            y1: top,
+        });
+        element
+    }
+
+    fn texts(doc: &InternalDocument) -> Vec<String> {
+        doc.elements
+            .iter()
+            .map(|element| match element.kind {
+                ElementKind::Image { image_index } => format!("image_{image_index}"),
+                _ => element.text.clone(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_region_lands_after_the_element_above_it() {
+        let mut doc = InternalDocument::new("pdf");
+        doc.push_element(paragraph("above", 1, 700.0, 750.0));
+        doc.push_element(paragraph("below", 1, 100.0, 150.0));
+        doc.push_element(paragraph("next page", 2, 700.0, 750.0));
+        insert_element_at_reading_position(&mut doc, image_element(0, 1, 300.0, 500.0));
+        assert_eq!(texts(&doc), ["above", "image_0", "below", "next page"]);
+    }
+
+    #[test]
+    fn a_region_below_every_element_of_its_page_lands_before_the_next_page() {
+        let mut doc = InternalDocument::new("pdf");
+        doc.push_element(paragraph("above", 1, 700.0, 750.0));
+        doc.push_element(paragraph("next page", 2, 700.0, 750.0));
+        insert_element_at_reading_position(&mut doc, image_element(0, 1, 20.0, 60.0));
+        assert_eq!(texts(&doc), ["above", "image_0", "next page"]);
+    }
+
+    #[test]
+    fn a_region_below_every_element_of_the_last_page_lands_at_the_end() {
+        let mut doc = InternalDocument::new("pdf");
+        doc.push_element(paragraph("first", 1, 700.0, 750.0));
+        doc.push_element(paragraph("second", 1, 400.0, 450.0));
+        insert_element_at_reading_position(&mut doc, image_element(0, 1, 20.0, 60.0));
+        assert_eq!(texts(&doc), ["first", "second", "image_0"]);
+    }
+
+    #[test]
+    fn only_picture_and_chart_regions_become_crops_with_point_bboxes() {
+        // 200x100 px rasters of 400x200 pt pages: 2 pt per pixel.
+        let rasters = vec![
+            image::RgbImage::from_pixel(200, 100, image::Rgb([255, 255, 255])),
+            image::RgbImage::from_pixel(200, 100, image::Rgb([255, 255, 255])),
+        ];
+        let detections = vec![
+            DetectionResult::new(
+                200,
+                100,
+                vec![LayoutDetection::new(
+                    LayoutClass::Text,
+                    0.9,
+                    BBox::new(10.0, 10.0, 190.0, 30.0),
+                )],
+            ),
+            DetectionResult::new(
+                200,
+                100,
+                vec![
+                    LayoutDetection::new(LayoutClass::Text, 0.9, BBox::new(10.0, 2.0, 190.0, 12.0)),
+                    LayoutDetection::new(LayoutClass::Picture, 0.8, BBox::new(50.0, 20.0, 150.0, 80.0)),
+                ],
+            ),
+        ];
+        let page_sizes = [(400.0, 200.0), (400.0, 200.0)];
+        let mut doc = InternalDocument::new("pdf");
+        doc.push_element(paragraph("page two text", 2, 170.0, 190.0));
+
+        append_layout_region_crops(&mut doc, &rasters, &detections, Some(&page_sizes));
+
+        assert_eq!(doc.images.len(), 1);
+        let crop = &doc.images[0];
+        assert_eq!(crop.page_number, Some(2));
+        assert_eq!(crop.image_kind, Some(ImageKind::Diagram));
+        assert_eq!(crop.format, "png");
+        // Picture (50,20)-(150,80) px plus 6 px padding = (44,14)-(156,86) px.
+        assert_eq!((crop.width, crop.height), (Some(112), Some(72)));
+        // PNG signature, then the IHDR chunk: big-endian width and height at bytes 16..24.
+        assert!(crop.data.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(&crop.data[16..24], [0, 0, 0, 112, 0, 0, 0, 72]);
+        // In points, bottom-left origin: x 44*2..156*2, y 200-86*2..200-14*2.
+        assert_eq!(
+            crop.bounding_box,
+            Some(BoundingBox {
+                x0: 88.0,
+                y0: 28.0,
+                x1: 312.0,
+                y1: 172.0,
+            })
+        );
+        assert_eq!(texts(&doc), ["page two text", "image_0"]);
+        assert_eq!(doc.elements[1].page, Some(2));
+        assert_eq!(doc.elements[1].bbox, crop.bounding_box);
     }
 }

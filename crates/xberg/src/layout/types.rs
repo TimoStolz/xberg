@@ -232,11 +232,13 @@ impl BBox {
     /// The gate is the union of the callers' gates: `encode_layout_region`
     /// (`layout-detection` + an OCR backend), the image/PDF formula crop
     /// paths (`formula-recognition`; the PDF one needs `pdf`) and the VLM
-    /// region crop (`liter-llm` + `layout-detection` + `pdf`). This module
-    /// also compiles under `layout-tract`, which has no caller.
+    /// region crop (`liter-llm` + `layout-detection` + `pdf`), and the PDF
+    /// layout region crops (`layout-detection` + `ocr-pipeline` + `pdf`). This
+    /// module also compiles under `layout-tract`, which has no caller.
     #[cfg(any(
         all(feature = "layout-detection", any(feature = "ocr", feature = "ocr-wasm")),
         all(feature = "formula-recognition", feature = "pdf"),
+        all(feature = "layout-detection", feature = "ocr-pipeline", feature = "pdf"),
         all(feature = "liter-llm", feature = "layout-detection", feature = "pdf")
     ))]
     pub(crate) fn clamp_to_image(&self, width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {

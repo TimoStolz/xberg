@@ -2210,7 +2210,7 @@ fn formula_synthesis_allowed(has_region_geometry: bool, formula_slot_count: usiz
 /// The page rasters reaching formula recognition are MediaBox-oriented: OCR
 /// rasters are normalized, and a rotated page's markdown raster is replaced by
 /// a placeholder with no detections (`markdown_layout_page_usable_for_native`).
-#[cfg(all(feature = "formula-recognition", feature = "layout-detection"))]
+#[cfg(all(feature = "layout-detection", any(feature = "ocr", feature = "ocr-pipeline")))]
 fn pdf_page_sizes_pt(content: &[u8], page_count: usize) -> Option<Vec<(f32, f32)>> {
     let doc = xberg_native_pdf::PdfDocument::from_bytes(content.to_vec()).ok()?;
     Some(
@@ -2603,7 +2603,7 @@ fn insert_recognized_formula_element(
 }
 
 // ~keep Detection geometry cannot assign list-item ownership. Defer standalone math until all open containers close.
-#[cfg(all(feature = "formula-recognition", feature = "layout-detection"))]
+#[cfg(all(feature = "layout-detection", any(feature = "ocr", feature = "ocr-pipeline")))]
 fn formula_container_boundary(doc: &InternalDocument, at: usize, page: Option<u32>) -> Option<usize> {
     let mut open = Vec::new();
     for element in &doc.elements[..at] {
@@ -2626,7 +2626,7 @@ fn formula_container_boundary(doc: &InternalDocument, at: usize, page: Option<u3
     None
 }
 
-#[cfg(all(feature = "formula-recognition", feature = "layout-detection"))]
+#[cfg(all(feature = "layout-detection", any(feature = "ocr", feature = "ocr-pipeline")))]
 fn update_formula_container_stack(open: &mut Vec<ElementKind>, kind: ElementKind) {
     if kind.is_container_start() {
         open.push(kind);
@@ -2671,7 +2671,12 @@ fn insert_image_ocr_text_anchor(doc: &mut InternalDocument, anchor: InternalElem
 /// Gives `element`, about to be spliced into `doc`, an ID no element of `doc` has.
 #[cfg(all(
     feature = "layout-detection",
-    any(feature = "formula-recognition", feature = "liter-llm")
+    any(
+        feature = "formula-recognition",
+        feature = "liter-llm",
+        feature = "ocr",
+        feature = "ocr-pipeline"
+    )
 ))]
 fn assign_unique_element_id(doc: &InternalDocument, element: &mut InternalElement) {
     // ~keep Insertion positions can be reused after shifts; allocate a fresh identity without renumbering old IDs.
@@ -2690,7 +2695,7 @@ fn assign_unique_element_id(doc: &InternalDocument, element: &mut InternalElemen
     }
 }
 
-#[cfg(all(feature = "formula-recognition", feature = "layout-detection"))]
+#[cfg(all(feature = "layout-detection", any(feature = "ocr", feature = "ocr-pipeline")))]
 fn insert_formula_document_element(doc: &mut InternalDocument, at: usize, mut element: InternalElement) {
     assign_unique_element_id(doc, &mut element);
     // ~keep Preserve stable element IDs while moving positional relationship endpoints with their elements.
@@ -3796,6 +3801,17 @@ impl PdfExtractor {
                 #[cfg(all(feature = "ocr", feature = "tokio-runtime"))]
                 routing.results_map.as_ref(),
             );
+        }
+
+        // Experiment switch (P3): `XBERG_LAYOUT_CROPS=1` appends Picture/Chart region crops of the
+        // markdown layout rasters as images (see `native_finalize::append_layout_region_crops`).
+        #[cfg(all(feature = "layout-detection", any(feature = "ocr", feature = "ocr-pipeline")))]
+        if std::env::var_os("XBERG_LAYOUT_CROPS").is_some_and(|v| v == "1")
+            && let (Some(images), Some(detections)) =
+                (markdown_layout_images.as_deref(), markdown_layout_detections.as_deref())
+        {
+            let page_sizes = pdf_page_sizes_pt(content, images.len());
+            native_finalize::append_layout_region_crops(&mut doc, images, detections, page_sizes.as_deref());
         }
 
         #[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]

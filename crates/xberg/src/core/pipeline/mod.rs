@@ -235,6 +235,10 @@ fn should_retain_images_after_ocr(config: &ExtractionConfig) -> bool {
     if config.wants_own_bytes_in_result() {
         return true;
     }
+    // Experiment switch (P3): layout region crops are returned even without an `images` config.
+    if std::env::var_os("XBERG_LAYOUT_CROPS").is_some_and(|v| v == "1") {
+        return true;
+    }
     #[cfg(feature = "pdf")]
     if config
         .pdf_options
