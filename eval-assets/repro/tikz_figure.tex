@@ -1,0 +1,22 @@
+% Minimal reproduction: a vector figure (TikZ paths, no image XObject) with a caption.
+\documentclass{article}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{tikz}
+\pagestyle{empty}
+\begin{document}
+\section*{A vector figure}
+The figure below is drawn with paths only. There is no image XObject in this PDF,
+so XObject-based image extraction returns nothing, although a reader sees a figure.
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[scale=1.2]
+  \draw[->] (0,0) -- (5,0) node[right] {$t$};
+  \draw[->] (0,0) -- (0,3) node[above] {$y$};
+  \draw[thick,blue] plot[domain=0:4.5,samples=60] (\x,{1.2+1.1*sin(\x r)});
+  \draw[thick,red,dashed] (0,1.2) -- (4.5,1.2);
+  \node at (2.5,-0.6) {\small sine signal around its mean};
+\end{tikzpicture}
+\caption{A sine signal (blue) and its mean (red, dashed).}
+\end{figure}
+Text after the figure continues here.
+\end{document}

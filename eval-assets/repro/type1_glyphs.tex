@@ -1,0 +1,25 @@
+% Minimal reproduction: embedded Type-1 (FontFile) Computer Modern fonts.
+% Rendered rasters must show x, n, Sigma, Xi, xi, nu as distinct glyphs.
+\documentclass{article}
+\usepackage[margin=2.5cm]{geometry}
+\pagestyle{empty}
+\begin{document}
+\section*{Expected value and variance}
+Let $X$ be a discrete random variable with values $x$ and probabilities $P(X=x)$.
+The expected value is the sum over all values $x$ weighted by their probability, and the
+variance measures the spread around the expected value. Both are written with the
+letters x, n and the capital Greek letter Sigma; none of them is a Xi, a xi or a nu.
+\begin{equation}
+  E[X] = \sum_{x} x\, P(X = x), \qquad \mathrm{Var}(X) = E\big[(X - E[X])^2\big]
+\end{equation}
+For a sample of $n$ observations $x_1, \dots, x_n$ the sample mean is
+\begin{equation}
+  \bar{x} = \frac{1}{n} \sum_{i=1}^{n} x_i, \qquad
+  s^2 = \frac{1}{n-1} \sum_{i=1}^{n} (x_i - \bar{x})^2 .
+\end{equation}
+The density of the normal distribution with mean $\mu$ and standard deviation $\sigma$ is
+\begin{equation}
+  f(x) = \frac{1}{\sigma\sqrt{2\pi}} \exp\!\left(-\frac{(x-\mu)^2}{2\sigma^2}\right).
+\end{equation}
+Reference glyphs: $x \quad n \quad \Sigma \quad \Xi \quad \xi \quad \nu$.
+\end{document}
