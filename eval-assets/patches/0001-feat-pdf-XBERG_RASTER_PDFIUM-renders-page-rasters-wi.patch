@@ -1,4 +1,4 @@
-From fcd4f81c7cd264cc67b5ff182322c536229a2454 Mon Sep 17 00:00:00 2001
+From a024a9c4808246fd65230da96644044a40e5daa7 Mon Sep 17 00:00:00 2001
 From: Timo Stolz <timo.stolz@gmail.com>
 Date: Fri, 4 Dec 2026 22:48:59 +0100
 Subject: [PATCH] feat(pdf): XBERG_RASTER_PDFIUM renders page rasters with
@@ -11,14 +11,17 @@ and the PNG page render (render_page_with_options). The canvas size is
 identical to the native path (same DPI plan); the render budget and the
 Type0 ink evidence are not applied. Experiment pending config plumbing.
 
+Tests pin the canvas to the native raster size and, with libpdfium, the
+CropBox reset.
+
 Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
 ---
  crates/xberg/src/extractors/pdf/mod.rs        |   2 +-
  .../xberg/src/extractors/pdf/pdfium_engine.rs |   4 +-
  crates/xberg/src/pdf/mod.rs                   |   3 +
- crates/xberg/src/pdf/render.rs                |  36 +++-
- .../xberg/src/pdf/render_pdfium_experiment.rs | 196 ++++++++++++++++++
- 5 files changed, 237 insertions(+), 4 deletions(-)
+ crates/xberg/src/pdf/render.rs                |  36 +-
+ .../xberg/src/pdf/render_pdfium_experiment.rs | 309 ++++++++++++++++++
+ 5 files changed, 350 insertions(+), 4 deletions(-)
  create mode 100644 crates/xberg/src/pdf/render_pdfium_experiment.rs
 
 diff --git a/crates/xberg/src/extractors/pdf/mod.rs b/crates/xberg/src/extractors/pdf/mod.rs
@@ -141,10 +144,10 @@ index dc87f58076..3ae48d8a96 100644
              } else {
 diff --git a/crates/xberg/src/pdf/render_pdfium_experiment.rs b/crates/xberg/src/pdf/render_pdfium_experiment.rs
 new file mode 100644
-index 0000000000..ce50fe76e5
+index 0000000000..1a5970baf8
 --- /dev/null
 +++ b/crates/xberg/src/pdf/render_pdfium_experiment.rs
-@@ -0,0 +1,196 @@
+@@ -0,0 +1,309 @@
 +//! Experiment switch: `XBERG_RASTER_PDFIUM=1` takes every page raster the native extraction
 +//! path uses (layout detection, OCR, formula crops) from pdfium instead of `xberg_native_pdf`.
 +//!
@@ -243,9 +246,7 @@ index 0000000000..ce50fe76e5
 +    } else {
 +        (media.width, media.height)
 +    };
-+    let scale = dpi as f32 / 72.0;
-+    let width = (w_pt * scale).ceil() as u32;
-+    let height = (h_pt * scale).ceil() as u32;
++    let (width, height) = canvas_px(w_pt, h_pt, dpi);
 +    if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
 +        return Err(invalid(
 +            page_index,
@@ -263,6 +264,13 @@ index 0000000000..ce50fe76e5
 +        height,
 +        media_box: crop_differs.then_some((media.x, media.y, media.x + media.width, media.y + media.height)),
 +    })
++}
++
++/// `xberg_native_pdf`'s raster size for `w_pt` x `h_pt` points at `dpi` without a scale override
++/// (`raster_budget::raster_dimensions`): `ceil(pt * dpi / 72)` per axis, in `f32` like the native path.
++fn canvas_px(w_pt: f32, h_pt: f32, dpi: u32) -> (u32, u32) {
++    let scale = dpi as f32 / 72.0;
++    ((w_pt * scale).ceil() as u32, (h_pt * scale).ceil() as u32)
 +}
 +
 +struct Canvas {
@@ -293,19 +301,19 @@ index 0000000000..ce50fe76e5
 +        .pages()
 +        .get(index)
 +        .map_err(|error| invalid(page_index, format!("page load failed: {error:?}")))?;
-+    if let Some((llx, lly, urx, ury)) = canvas.media_box {
-+        if let Err(error) = page.boundaries_mut().set_crop(PdfRect::new(
++    if let Some((llx, lly, urx, ury)) = canvas.media_box
++        && let Err(error) = page.boundaries_mut().set_crop(PdfRect::new(
 +            PdfPoints::new(lly),
 +            PdfPoints::new(llx),
 +            PdfPoints::new(ury),
 +            PdfPoints::new(urx),
-+        )) {
-+            tracing::warn!(
-+                page = page_index + 1,
-+                ?error,
-+                "pdfium raster: could not reset the CropBox to the MediaBox"
-+            );
-+        }
++        ))
++    {
++        tracing::warn!(
++            page = page_index + 1,
++            ?error,
++            "pdfium raster: could not reset the CropBox to the MediaBox"
++        );
 +    }
 +    let config = PdfRenderConfig::new()
 +        .set_fixed_size(canvas.width as Pixels, canvas.height as Pixels)
@@ -335,11 +343,119 @@ index 0000000000..ce50fe76e5
 +        ));
 +    }
 +    let mut data = Vec::with_capacity((width as usize) * (height as usize) * 3);
-+    for pixel in rgba.chunks_exact(4) {
++    for pixel in rgba.as_chunks::<4>().0 {
 +        data.extend_from_slice(&pixel[..3]);
 +    }
 +    tracing::debug!(page = page_index + 1, dpi, width, height, "pdfium page raster");
 +    Ok(Rgb8Raster { width, height, data })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// A one-page PDF of `w` x `h` points with `/Rotate`, an optional `/CropBox`, and a black
++    /// rectangle filled over (20, 20)-(80, 60) in user space.
++    fn one_page_pdf(w: f32, h: f32, rotate: i32, crop: Option<[f32; 4]>) -> Vec<u8> {
++        let content = "0 0 0 rg 20 20 60 40 re f\n";
++        let crop = crop
++            .map(|[llx, lly, urx, ury]| format!(" /CropBox [{llx} {lly} {urx} {ury}]"))
++            .unwrap_or_default();
++        let objects = [
++            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
++            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
++            format!(
++                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}]{crop} /Rotate {rotate} /Resources << >> /Contents 4 0 R >>"
++            ),
++            format!("<< /Length {} >>\nstream\n{content}endstream", content.len()),
++        ];
++        let mut pdf = b"%PDF-1.4\n".to_vec();
++        let mut offsets = Vec::new();
++        for (index, body) in objects.iter().enumerate() {
++            offsets.push(pdf.len());
++            pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", index + 1).as_bytes());
++        }
++        let xref = pdf.len();
++        let size = objects.len() + 1;
++        pdf.extend_from_slice(format!("xref\n0 {size}\n0000000000 65535 f \n").as_bytes());
++        for offset in offsets {
++            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
++        }
++        pdf.extend_from_slice(
++            format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
++        );
++        pdf
++    }
++
++    #[test]
++    fn canvas_px_rounds_fractional_points_up_like_the_native_renderer() {
++        assert_eq!(canvas_px(612.0, 792.0, 72), (612, 792));
++        assert_eq!(canvas_px(612.0, 792.0, 150), (1275, 1650));
++        // 595.28 * 150 / 72 = 1240.17, 841.89 * 150 / 72 = 1753.94
++        assert_eq!(canvas_px(595.28, 841.89, 150), (1241, 1754));
++        // 100.4 * 96 / 72 = 133.87, 50.6 * 96 / 72 = 67.47
++        assert_eq!(canvas_px(100.4, 50.6, 96), (134, 68));
++    }
++
++    /// The canvas the pdfium bridge requests equals the raster the native path renders, for
++    /// fractional MediaBoxes, quarter turns and a CropBox the native renderer ignores.
++    #[test]
++    fn native_canvas_equals_the_native_raster_size() {
++        // (width pt, height pt, /Rotate, /CropBox, dpi)
++        let cases = [
++            (612.0, 792.0, 0, None, 72),
++            (595.28, 841.89, 0, None, 150),
++            (100.4, 50.6, 0, None, 96),
++            (100.4, 50.6, 90, None, 200),
++            (99.99, 33.33, 270, None, 72),
++            (41.95, 59.53, 0, None, 300),
++            (100.0, 80.0, 0, Some([10.0, 10.0, 90.0, 70.0]), 144),
++        ];
++        for (w, h, rotate, crop, dpi) in cases {
++            let label = format!("{w}x{h} pt, /Rotate {rotate}, crop {crop:?}, {dpi} dpi");
++            let doc = xberg_native_pdf::PdfDocument::from_bytes(one_page_pdf(w, h, rotate, crop))
++                .unwrap_or_else(|error| panic!("{label}: fixture must open: {error}"));
++            let canvas = native_canvas(&doc, 0, dpi).unwrap_or_else(|error| panic!("{label}: {error}"));
++            let (raster, rendered_dpi) =
++                xberg_native_pdf::rendering::render_rgb8_page_with_dpi_budget(&doc, 0, dpi, dpi, 1 << 32)
++                    .unwrap_or_else(|error| panic!("{label}: native render failed: {error}"));
++            assert_eq!(rendered_dpi, dpi, "{label}");
++            assert_eq!((canvas.width, canvas.height), (raster.width, raster.height), "{label}");
++            assert_eq!(canvas.media_box.is_some(), crop.is_some(), "{label}");
++        }
++    }
++
++    /// Needs libpdfium: runs only when `PDFIUM_DYNAMIC_LIB_PATH` is set, passes trivially otherwise.
++    #[test]
++    fn pdfium_renders_the_native_canvas_with_the_crop_box_reset_to_the_media_box() {
++        if std::env::var_os("PDFIUM_DYNAMIC_LIB_PATH").is_none() {
++            eprintln!("skipped: set PDFIUM_DYNAMIC_LIB_PATH to the directory holding libpdfium");
++            return;
++        }
++        let doc =
++            xberg_native_pdf::PdfDocument::from_bytes(one_page_pdf(100.0, 80.0, 0, Some([10.0, 10.0, 90.0, 70.0])))
++                .expect("fixture must open");
++        let raster: Rgb8Raster = render_page(&doc, 0, 144).expect("pdfium render");
++        assert_eq!((raster.width, raster.height), (200, 160));
++        assert_eq!(raster.data.len(), 200 * 160 * 3);
++        let pixel = |x: u32, y: u32| {
++            let at = ((y * raster.width + x) * 3) as usize;
++            [raster.data[at], raster.data[at + 1], raster.data[at + 2]]
++        };
++        // 2 px per point, y down from the 80 pt top: (25, 40) pt is inside the rectangle.
++        assert!(
++            pixel(50, 80).iter().all(|&channel| channel < 64),
++            "inside: {:?}",
++            pixel(50, 80)
++        );
++        // (15, 40) pt is left of it. Had pdfium kept the CropBox, the canvas would stretch the
++        // crop over 200 px and this pixel would land at (22, 40) pt, inside the rectangle.
++        assert_eq!(pixel(30, 80), [255, 255, 255], "outside");
++
++        let png: RenderedImage = render_page(&doc, 0, 144).expect("pdfium PNG render");
++        assert_eq!((png.width, png.height, png.format), (200, 160, ImageFormat::Png));
++        assert!(png.data.starts_with(b"\x89PNG"));
++    }
 +}
 -- 
 2.56.1
