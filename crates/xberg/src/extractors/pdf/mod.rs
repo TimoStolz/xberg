@@ -35,7 +35,7 @@ pub(crate) mod ocr;
 mod outline_ocr;
 mod pages;
 #[cfg(all(feature = "pdf", feature = "pdf-pdfium", not(target_arch = "wasm32")))]
-mod pdfium_engine;
+pub(crate) mod pdfium_engine;
 #[cfg(feature = "layout-detection")]
 pub(crate) mod reading_order;
 #[cfg(all(feature = "liter-llm", feature = "layout-detection"))]

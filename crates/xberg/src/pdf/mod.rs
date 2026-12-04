@@ -35,6 +35,9 @@ pub(crate) mod object_graph;
 #[cfg(feature = "pdf")]
 /// PDF page rendering to raster images.
 pub mod render;
+#[cfg(all(feature = "pdf", feature = "pdf-pdfium", feature = "image-encode"))]
+/// Experiment: `XBERG_RASTER_PDFIUM=1` takes page rasters from pdfium.
+pub(crate) mod render_pdfium_experiment;
 #[cfg(feature = "pdf")]
 /// Drawn ruling-line detection shared by the layout gate and the table gate.
 pub(crate) mod rules;
