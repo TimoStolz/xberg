@@ -510,6 +510,27 @@ pub fn render_rgb8_page_with_budget_evidence(
     Ok((raster, dpi, type0_ink_loss))
 }
 
+/// Internal Core bridge: the admission [`render_rgb8_page_with_dpi_budget`] and
+/// [`render_png_page_with_dpi_budget`] make before they allocate a canvas, without rendering:
+/// the highest DPI at or above `minimum_dpi` whose working set fits `max_working_bytes`, and the
+/// raster `(width, height)` at that DPI, as `(dpi, width, height)`. Refuses with the same error as
+/// those renders when even the floor does not fit. Allocates no pixels, so another rasterizer can
+/// be held to the native render budget.
+#[doc(hidden)]
+pub fn admit_png_render_dpi(
+    doc: &crate::document::PdfDocument,
+    page_num: usize,
+    dpi: u32,
+    minimum_dpi: u32,
+    max_working_bytes: usize,
+) -> Result<(u32, u32, u32)> {
+    let budget = page_renderer::PngRenderBudget {
+        max_working_bytes,
+        minimum_dpi,
+    };
+    page_renderer::admit_png_page_dpi(doc, page_num, dpi, &budget)
+}
+
 /// Internal Core bridge returning whether a Type0 glyph lost ink during this render.
 #[doc(hidden)]
 pub fn render_png_page_with_ink_evidence(
