@@ -30,9 +30,10 @@
 //! in one process is a logic error: `Pdfium::new`/`new_with_config` assert the
 //! cell is still empty (a second call panics), and the `bind_*` functions return
 //! `PdfiumError::PdfiumLibraryBindingsAlreadyInitialized` on a second call even
-//! when the first one succeeded. [`bind_once`] is therefore the *only* call site
-//! in this engine that attempts a bind, and it caches the outcome -- success or
-//! failure -- in its own `OnceCell`. A host application that bound pdfium before
+//! when the first one succeeded. [`bind_once`] is therefore the *only* function
+//! that attempts a bind (this engine and the `XBERG_RASTER_PDFIUM` raster
+//! experiment in `crate::pdf::render_pdfium_experiment` both go through it), and
+//! it caches the outcome -- success or failure -- in its own `OnceCell`. A host application that bound pdfium before
 //! this engine ran is not an error: the existing bindings are reused.
 //!
 //! # Library discovery is a runtime concern, not a build-time one
@@ -278,7 +279,7 @@ fn password_failure_message(passwords_supplied: bool) -> &'static str {
     }
 }
 
-fn is_password_error(error: &PdfiumError) -> bool {
+pub(crate) fn is_password_error(error: &PdfiumError) -> bool {
     matches!(
         error,
         PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::PasswordError)
