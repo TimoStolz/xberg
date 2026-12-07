@@ -86,6 +86,92 @@ pub(super) use raster_budget::straight_rgb8_in_place;
 pub(super) use raster_budget::{PNG_FIXED_OVERHEAD, RGBA_AND_PNG_BYTES_PER_PIXEL};
 use raster_budget::{declares_spot_soft_mask, encode_png, fit_png_dpi, raster_dimensions, resize_rgba};
 
+/// The spot inks of the CMYK + spot-ink sidecar for this page, or `None` when the page gets no
+/// sidecar. `force_cmyk_sidecar` is the separation renderer's override of the OutputIntent gate.
+fn page_sidecar_spots(
+    doc: &PdfDocument,
+    page_num: usize,
+    resources: &Object,
+    force_cmyk_sidecar: bool,
+) -> Option<Vec<String>> {
+    // Decide whether to allocate the CMYK + spot-ink sidecar. The
+    // CMYK plane costs `4·width·height` bytes per page and mirrors
+    // every opaque CMYK paint so the compose-first and overprint
+    // correction helpers can read the backdrop CMYK quadruple
+    // directly instead of inverting the post-ICC RGB. Each spot
+    // ink adds one extra plane of `width·height` bytes.
+    //
+    // Allocation is gated on (a) the OutputIntent declares a
+    // CMYK profile — without one, the process-side helpers would
+    // not fire at all — and (b) the page resources declare
+    // ExtGState entries that could drive transparency or
+    // overprint, or the page's Form XObjects declare /Group dicts
+    // or /SMask entries (which trigger transparency-group
+    // compositing). When either condition is false the sidecar
+    // stays `None` and the per-paint mirror is a no-op; the
+    // detection-OFF path is byte-identical to the pre-sidecar
+    // behaviour.
+    //
+    // The spot ink set is discovered with the same walker the
+    // separation renderer's per-plate path uses (§8.6.6.4 /
+    // §8.6.6.5: `/Separation` and non-process `/DeviceN`
+    // colorants, with `/All` and `/None` filtered out). Sizing
+    // the sidecar's spot lanes up front means subsequent paint
+    // operators can blind-index by ink without re-walking the
+    // resource tree. ~keep
+    // ISO 32000-1 §11.7.3 + §11.7.4.2 + §10.5: the sidecar carries
+    // the composite-then-separate workflow's process + spot lanes.
+    // The default page-renderer path gates on the OutputIntent CMYK
+    // profile because the compose-first / overprint-correction
+    // helpers only fire when there is a non-trivial CMYK→RGB
+    // transform to compose under. The separation entry point flips
+    // `force_cmyk_sidecar` so the sidecar lives on every
+    // detection-ON page regardless of OutputIntent — the per-plate
+    // output is meaningful even without a press ICC profile (it is
+    // the raw subtractive tint at every pixel). ~keep
+    let needed = (force_cmyk_sidecar || doc.output_intent_cmyk_profile().is_some())
+        && page_declares_transparency_or_overprint(doc, resources);
+    needed.then(|| sidecar_mod::discover_page_spot_inks(doc, page_num))
+}
+
+/// The highest DPI at or above `budget.minimum_dpi` whose PNG working set (canvas, sidecar planes,
+/// encode allowance) fits `budget.max_working_bytes`, or the refusal when even the floor does not.
+fn fit_page_png_dpi(
+    doc: &PdfDocument,
+    resources: &Object,
+    spots: Option<&[String]>,
+    dpi: u32,
+    budget: &PngRenderBudget,
+    dimensions_at_dpi: impl Fn(u32) -> (u32, u32),
+) -> Result<u32> {
+    // Top-level mask snapshots can be outside a reservation scope. Keep their
+    // preflight allowance for ink pages. Group and paint workspace is checked
+    // by the live reservations before allocation, including during source replay.
+    let soft_mask = spots.is_some_and(|inks| !inks.is_empty()) && declares_spot_soft_mask(doc, resources);
+    fit_png_dpi(dpi, budget, spots, soft_mask, dimensions_at_dpi)
+}
+
+/// The admission [`PageRenderer::render_page_with_budget`] makes for a page rendered with
+/// default options (MediaBox, no scale override) before it allocates the canvas: the DPI and the
+/// raster `(width, height)` at that DPI. Allocates no pixels. The live workspace retries a native
+/// render may still make (knockout groups) are not part of the admission.
+pub(super) fn admit_png_page_dpi(
+    doc: &PdfDocument,
+    page_num: usize,
+    dpi: u32,
+    budget: &PngRenderBudget,
+) -> Result<(u32, u32, u32)> {
+    let page_info = doc.get_page_info(page_num)?;
+    let page_box = super::page_render_box(&page_info.media_box, None);
+    let (page_w, page_h) = super::rotated_page_extent(&page_box, page_info.rotation);
+    let dimensions_at_dpi = |dpi| raster_dimensions(page_w, page_h, dpi as f32 / 72.0, false);
+    let resources = doc.get_page_resources(page_num)?;
+    let spots = page_sidecar_spots(doc, page_num, &resources, false);
+    let dpi = fit_page_png_dpi(doc, &resources, spots.as_deref(), dpi, budget, dimensions_at_dpi)?;
+    let (width, height) = dimensions_at_dpi(dpi);
+    Ok((dpi, width, height))
+}
+
 /// Which path-paint side(s) [`PageRenderer::pipeline_resolve_paint_gs`]
 /// should resolve for the current operator.
 ///
@@ -692,12 +778,7 @@ impl PageRenderer {
             .map(|budget| {
                 let resources = doc.get_page_resources(page_num)?;
                 let spots = self.page_sidecar_spots(doc, page_num, &resources);
-                // Top-level mask snapshots can be outside a reservation scope. Keep their
-                // preflight allowance for ink pages. Group and paint workspace is checked
-                // by the live reservations before allocation, including during source replay.
-                let soft_mask =
-                    spots.as_deref().is_some_and(|inks| !inks.is_empty()) && declares_spot_soft_mask(doc, &resources);
-                dpi = fit_png_dpi(dpi, budget, spots.as_deref(), soft_mask, dimensions_at_dpi)?;
+                dpi = fit_page_png_dpi(doc, &resources, spots.as_deref(), dpi, budget, dimensions_at_dpi)?;
                 Ok::<_, Error>((resources, spots))
             })
             .transpose()?;
@@ -786,44 +867,7 @@ impl PageRenderer {
     }
 
     fn page_sidecar_spots(&self, doc: &PdfDocument, page_num: usize, resources: &Object) -> Option<Vec<String>> {
-        // Decide whether to allocate the CMYK + spot-ink sidecar. The
-        // CMYK plane costs `4·width·height` bytes per page and mirrors
-        // every opaque CMYK paint so the compose-first and overprint
-        // correction helpers can read the backdrop CMYK quadruple
-        // directly instead of inverting the post-ICC RGB. Each spot
-        // ink adds one extra plane of `width·height` bytes.
-        //
-        // Allocation is gated on (a) the OutputIntent declares a
-        // CMYK profile — without one, the process-side helpers would
-        // not fire at all — and (b) the page resources declare
-        // ExtGState entries that could drive transparency or
-        // overprint, or the page's Form XObjects declare /Group dicts
-        // or /SMask entries (which trigger transparency-group
-        // compositing). When either condition is false the sidecar
-        // stays `None` and the per-paint mirror is a no-op; the
-        // detection-OFF path is byte-identical to the pre-sidecar
-        // behaviour.
-        //
-        // The spot ink set is discovered with the same walker the
-        // separation renderer's per-plate path uses (§8.6.6.4 /
-        // §8.6.6.5: `/Separation` and non-process `/DeviceN`
-        // colorants, with `/All` and `/None` filtered out). Sizing
-        // the sidecar's spot lanes up front means subsequent paint
-        // operators can blind-index by ink without re-walking the
-        // resource tree. ~keep
-        // ISO 32000-1 §11.7.3 + §11.7.4.2 + §10.5: the sidecar carries
-        // the composite-then-separate workflow's process + spot lanes.
-        // The default page-renderer path gates on the OutputIntent CMYK
-        // profile because the compose-first / overprint-correction
-        // helpers only fire when there is a non-trivial CMYK→RGB
-        // transform to compose under. The separation entry point flips
-        // `force_cmyk_sidecar` so the sidecar lives on every
-        // detection-ON page regardless of OutputIntent — the per-plate
-        // output is meaningful even without a press ICC profile (it is
-        // the raw subtractive tint at every pixel). ~keep
-        let needed = (self.force_cmyk_sidecar || doc.output_intent_cmyk_profile().is_some())
-            && page_declares_transparency_or_overprint(doc, resources);
-        needed.then(|| sidecar_mod::discover_page_spot_inks(doc, page_num))
+        page_sidecar_spots(doc, page_num, resources, self.force_cmyk_sidecar)
     }
 
     /// Load resources (fonts, color spaces) into local cache.

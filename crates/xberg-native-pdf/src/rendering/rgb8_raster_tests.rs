@@ -1,4 +1,4 @@
-use super::{render_png_page_with_dpi_budget, render_rgb8_page_with_dpi_budget};
+use super::{admit_png_render_dpi, render_png_page_with_dpi_budget, render_rgb8_page_with_dpi_budget};
 use crate::document::PdfDocument;
 
 /// A one-page PDF with text, opaque and translucent fills, and a stroked path.
@@ -74,4 +74,72 @@ fn rgb8_bridge_admits_the_same_reduced_dpi_under_a_tight_budget() {
     assert_eq!(admitted, expected_dpi);
     assert_eq!((raster.width, raster.height), expected.dimensions());
     assert!(raster.data == expected.as_raw()[..], "pixels differ");
+}
+
+/// A one-page PDF with the given `/MediaBox` and `/Rotate` and one filled rectangle.
+fn box_pdf(media_box: [f32; 4], rotate: i32) -> PdfDocument {
+    let content = "0.2 0.4 0.8 rg 10 10 30 20 re f";
+    let [llx, lly, urx, ury] = media_box;
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [{llx} {lly} {urx} {ury}] /Rotate {rotate} \
+             /Resources << >> /Contents 4 0 R >>"
+        ),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+    ];
+    let mut bytes = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(bytes.len());
+        bytes.extend_from_slice(format!("{} 0 obj\n{object}\nendobj\n", index + 1).as_bytes());
+    }
+    let xref = bytes.len();
+    bytes.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    for offset in offsets {
+        bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    bytes.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    PdfDocument::from_bytes(bytes).expect("open fixture PDF")
+}
+
+/// The admission bridge decides what the budgeted render decides, without rendering: the same
+/// DPI and raster size when the page fits or is clamped, the same error when it is refused.
+#[test]
+fn admission_bridge_matches_the_budgeted_render() {
+    // (MediaBox, /Rotate, requested dpi, minimum dpi, byte limit)
+    let cases = [
+        ([0.0, 0.0, 612.0, 792.0], 0, 150, 150, 1usize << 28),
+        ([0.0, 0.0, 612.0, 792.0], 0, 400, 72, 64 << 20),
+        ([0.0, 0.0, 612.0, 1008.0], 90, 300, 72, 64 << 20),
+        ([612.0, 792.0, 0.0, 0.0], 0, 200, 72, 32 << 20),
+        ([0.0, 0.0, 100.4, 50.6], 270, 96, 96, 1 << 28),
+        ([0.0, 0.0, 612.0, 792.0], 0, 300, 300, 4 << 20),
+        ([0.0, 0.0, 612.0, 792.0], 0, 300, 200, 1 << 20),
+    ];
+    for (media_box, rotate, dpi, minimum_dpi, limit) in cases {
+        let label = format!("{media_box:?} /Rotate {rotate} at {dpi} (floor {minimum_dpi}) under {limit} bytes");
+        let doc = box_pdf(media_box, rotate);
+        let admitted = admit_png_render_dpi(&doc, 0, dpi, minimum_dpi, limit);
+        let rendered = render_rgb8_page_with_dpi_budget(&doc, 0, dpi, minimum_dpi, limit);
+        match (admitted, rendered) {
+            (Ok((admitted_dpi, width, height)), Ok((raster, rendered_dpi))) => {
+                assert_eq!(admitted_dpi, rendered_dpi, "{label}");
+                assert_eq!((width, height), (raster.width, raster.height), "{label}");
+            }
+            (Err(admitted), Err(rendered)) => assert_eq!(admitted.to_string(), rendered.to_string(), "{label}"),
+            (admitted, rendered) => panic!(
+                "{label}: admission {:?} disagrees with the render {:?}",
+                admitted,
+                rendered.map(|(raster, dpi)| (dpi, raster.width, raster.height))
+            ),
+        }
+    }
 }
