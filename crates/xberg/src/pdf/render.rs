@@ -2379,6 +2379,12 @@ mod tests {
     /// ink is missing.
     #[test]
     fn a_type3_font_page_reports_no_missing_glyph_ink() {
+        // Pins the native renderer's glyph diagnostics; pdfium rasters carry none, so the
+        // experiment switch has nothing for this test to observe. ~keep
+        #[cfg(all(feature = "pdf-pdfium", feature = "image-encode"))]
+        if crate::pdf::render_pdfium_experiment::enabled() {
+            return;
+        }
         assert!(
             install_pdf_render_diagnostics(),
             "no other component should own the tracing dispatcher in this test binary"
