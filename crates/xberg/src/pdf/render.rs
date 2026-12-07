@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 ///
 /// See [`take_xberg_native_pdf_render_warnings`] for why this exists and where the
 /// gap is upstream vs. xberg-side.
-const PDF_RENDER_WARNING_SOURCE: &str = "pdf-render";
+pub(crate) const PDF_RENDER_WARNING_SOURCE: &str = "pdf-render";
 
 #[cfg(any(feature = "ocr", feature = "ocr-pipeline", feature = "layout-detection"))]
 const ROTATED_PNG_ENCODE_BYTES_PER_PIXEL: u64 = 4;
@@ -1036,11 +1036,19 @@ pub(crate) fn render_pdf_layout_page(
     // and the bridge reproduces those exact pixels under the same render budget. ~keep
     let (raster, dpi) = render_page_capturing_glyph_drops(page_index, || {
         guard_render_panic(page_index, || {
-            // Experiment: pdfium rasters at the DPI the native path chose, budget ignored. ~keep
+            // Experiment: pdfium rasters, admitted against the same render budget. ~keep
             #[cfg(all(feature = "pdf-pdfium", feature = "image-encode"))]
-            if super::render_pdfium_experiment::enabled() {
-                return super::render_pdfium_experiment::render_page(doc, page_index, options.dpi)
-                    .map(|raster| (raster, options.dpi));
+            if super::render_pdfium_experiment::enabled()
+                && let Some(rendered) = super::render_pdfium_experiment::render_page(
+                    doc,
+                    page_index,
+                    options.dpi,
+                    minimum_dpi,
+                    Some(max_working_bytes),
+                )
+                .transpose()
+            {
+                return rendered;
             }
             xberg_native_pdf::rendering::render_rgb8_page_with_dpi_budget(
                 doc,
@@ -1231,11 +1239,20 @@ fn render_pdf_ocr_page_through<T: OcrPageRaster>(
     };
     let (rendered, dpi, type0_ink_loss) = render_page_capturing_glyph_drops(page_index, || {
         guard_render_panic(page_index, || {
-            // Experiment: pdfium rasters at the planned DPI; no budget, no Type0 ink evidence. ~keep
+            // Experiment: pdfium rasters, admitted against the same render budget. Pdfium reports
+            // no glyph evidence, so there is no Type0 ink loss to report either. ~keep
             #[cfg(all(feature = "pdf-pdfium", feature = "image-encode"))]
-            if super::render_pdfium_experiment::enabled() {
-                return super::render_pdfium_experiment::render_page::<T>(doc, page_index, options.dpi)
-                    .map(|raster| (raster, options.dpi, false));
+            if super::render_pdfium_experiment::enabled()
+                && let Some(rendered) = super::render_pdfium_experiment::render_page::<T>(
+                    doc,
+                    page_index,
+                    options.dpi,
+                    floor,
+                    Some(security_limits.max_content_size),
+                )
+                .transpose()
+            {
+                return rendered.map(|(raster, dpi)| (raster, dpi, false));
             }
             render(doc, page_index, options.dpi, floor, security_limits.max_content_size).map_err(
                 |(error, exceeded)| {
@@ -1298,12 +1315,21 @@ fn render_page_with_options(
     // instead of leaving it armed on a pooled thread.
     render_page_capturing_glyph_drops(page_index, || {
         guard_render_panic(page_index, || {
-            // Experiment: pdfium PNG rasters at the requested DPI, budget ignored. ~keep
+            // Experiment: pdfium PNG rasters, admitted against the same render budget: the
+            // requested DPI or a refusal, as `render_png_page_with_budget` decides. ~keep
             #[cfg(all(feature = "pdf-pdfium", feature = "image-encode"))]
             if super::render_pdfium_experiment::enabled()
                 && options.format == xberg_native_pdf::rendering::ImageFormat::Png
+                && let Some(rendered) = super::render_pdfium_experiment::render_page(
+                    doc,
+                    page_index,
+                    options.dpi,
+                    options.dpi,
+                    max_png_working_bytes,
+                )
+                .transpose()
             {
-                return super::render_pdfium_experiment::render_page(doc, page_index, options.dpi);
+                return rendered.map(|(image, _)| image);
             }
             if let Some(limit) = max_png_working_bytes {
                 xberg_native_pdf::rendering::render_png_page_with_budget(doc, page_index, options.dpi, limit)
