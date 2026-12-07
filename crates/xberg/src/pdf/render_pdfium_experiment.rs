@@ -347,6 +347,11 @@ mod tests {
             ),
             format!("<< /Length {} >>\nstream\n{content}endstream", content.len()),
         ];
+        assemble(&objects)
+    }
+
+    /// A PDF file of `objects`, numbered from 1, with object 1 as the catalog.
+    fn assemble(objects: &[String]) -> Vec<u8> {
         let mut pdf = b"%PDF-1.4\n".to_vec();
         let mut offsets = Vec::new();
         for (index, body) in objects.iter().enumerate() {
@@ -411,6 +416,40 @@ mod tests {
             .expect("pdfium must render, not fall back");
         assert_eq!(rendered_dpi, dpi);
         raster
+    }
+
+    /// The per-input page limit (`open_page_prefix`) bounds the pdfium path too: a page past the
+    /// limit is refused by the native document before pdfium is touched, and pdfium's own page
+    /// count is never consulted.
+    #[test]
+    fn pages_past_the_page_limit_are_not_rendered() {
+        let content = BLACK_RECT;
+        let page = |contents: u32| {
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 80] /Resources << >> /Contents {contents} 0 R >>")
+        };
+        let stream = format!("<< /Length {} >>\nstream\n{content}endstream", content.len());
+        let pdf = assemble(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+            page(5),
+            page(5),
+            stream,
+        ]);
+        // What `crate::pdf::native::open_page_prefix(pdf, Some(1))` does; that helper is
+        // compiled only with the OCR and layout features. ~keep
+        let mut doc = open(pdf);
+        doc.limit_pages(1).expect("fixture has two pages");
+        for budget in [None, Some(1 << 28)] {
+            let error = render_page::<Rgb8Raster>(&doc, 1, 72, 72, budget).expect_err("page 2 is past the limit");
+            assert!(error.to_string().contains("exceeds extraction range"), "{error}");
+        }
+        if !pdfium_or_skip() {
+            return;
+        }
+        let (raster, _) = render_page::<Rgb8Raster>(&doc, 0, 72, 72, Some(1 << 28))
+            .expect("page 1 is inside the limit")
+            .expect("pdfium renders");
+        assert_eq!((raster.width, raster.height), (100, 80));
     }
 
     #[test]
