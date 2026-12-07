@@ -2567,6 +2567,13 @@ mod tests {
     async fn glyph_drop_warnings_survive_the_spawn_blocking_layout_pass() {
         use crate::core::config::layout::LayoutStrategy;
 
+        // Pins the native renderer's glyph diagnostics; pdfium rasters carry none, so the
+        // experiment switch has nothing for this test to observe. ~keep
+        #[cfg(all(feature = "pdf-pdfium", feature = "image-encode"))]
+        if crate::pdf::render_pdfium_experiment::enabled() {
+            return;
+        }
+
         // Capture is opt-in: unless an application (here, the test) asks for it,
         // `render_page_capturing_glyph_drops` arms nothing. Asserting the return value
         // (rather than ignoring it) is required, not cosmetic — a test binary where some
